@@ -293,6 +293,29 @@ paths:
         '200':
           description: List of past matches
 
+  /api/v1/health:
+    get:
+      summary: Health check (liveness + database readiness)
+      description: |
+        Implemented by all three services (roster :8080, match-analytics :8081, rank-calculator :8082).
+        Public endpoint, no JWT required. Called by the frontend prewarmCloudServices() to wake up
+        Cloud Run instances. roster-service and match-analytics-service also run `SELECT 1`
+        against PostgreSQL; rank-calculator-service has no database and omits the `database` field.
+      tags: [Observability]
+      responses:
+        '200':
+          description: Service is up (and its database is reachable)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '503':
+          description: Service is running but its database is not reachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
   /internal/v1/calculate-rating:
     post:
       summary: Internal stateless RR delta calculation
@@ -444,3 +467,18 @@ components:
           type: integer
         isAfk:
           type: boolean
+
+    HealthResponse:
+      type: object
+      required: [status, service]
+      properties:
+        status:
+          type: string
+          enum: [UP, DOWN]
+        service:
+          type: string
+          example: roster-service
+        database:
+          type: string
+          enum: [UP, DOWN]
+          description: Present only for services with a database
