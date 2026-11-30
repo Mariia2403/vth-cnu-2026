@@ -4,6 +4,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 
@@ -23,6 +24,8 @@ import io.micronaut.http.annotation.Put;
 import io.micronaut.serde.annotation.Serdeable;
 import io.micronaut.validation.Validated;
 import jakarta.inject.Inject;
+import jakarta.validation.ConstraintViolation;
+import jakarta.validation.ConstraintViolationException;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -241,6 +244,17 @@ public class RosterController {
         return HttpResponse.notFound(new ErrorDto("ROSTER_NOT_FOUND", ex.getMessage()));
     }
 
+    @Error(exception = ConstraintViolationException.class)
+    public HttpResponse<ErrorDto> handleValidationError(HttpRequest<?> request, ConstraintViolationException ex) {
+        // Same ErrorDto shape as domain errors; only the human-readable constraint messages, no internals
+        String message = ex.getConstraintViolations().stream()
+            .map(ConstraintViolation::getMessage)
+            .sorted()
+            .collect(Collectors.joining("; "));
+        log.warn("Validation error on {}: {}", request.getPath(), message);
+        return HttpResponse.badRequest(new ErrorDto("VALIDATION_ERROR", message));
+    }
+
     @Error(exception = DomainException.class)
     public HttpResponse<ErrorDto> handleDomainError(HttpRequest<?> request, DomainException ex) {
         HttpStatus status;
@@ -254,6 +268,10 @@ public class RosterController {
             status = HttpStatus.CONFLICT;
             log.warn("Domain error (conflict): {} - {}", ex.getCode(), ex.getMessage());
         } else if (ex.getCode().startsWith("ROSTER_ALREADY_ARCHIVED")) {
+            status = HttpStatus.CONFLICT;
+            log.warn("Domain error (conflict): {} - {}", ex.getCode(), ex.getMessage());
+        } else if (ex.getCode().startsWith("ROSTER_NOT_IN_DRAFT")) {
+            // Action is valid in general, but conflicts with the CURRENT state (LOCKED/ARCHIVED) -> 409
             status = HttpStatus.CONFLICT;
             log.warn("Domain error (conflict): {} - {}", ex.getCode(), ex.getMessage());
         } else {
