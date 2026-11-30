@@ -309,6 +309,9 @@ export function renderRosterUI(roster, reason = 'unknown') {
             
             const removeLink = roster._links && roster._links[`remove_agent_${member.agentKey}`];
             const hasRemovePermission = removeLink !== undefined;
+            // HATEOAS: the server sends transfer_captain only to the current captain of a DRAFT roster.
+            // The client does not re-check roles or status, it only offers the action to non-captain members.
+            const canMakeCaptain = Boolean(roster._links && roster._links.transfer_captain) && member.roleType !== 'CAPTAIN';
             
             grid.innerHTML += `
                 <div class="bg-valodark/90 border border-gray-700/80 rounded-lg p-3 flex items-center space-x-3 clip-card">
@@ -322,6 +325,12 @@ export function renderRosterUI(roster, reason = 'unknown') {
                         </div>
                         <span class="text-[10px] font-mono text-gray-400 uppercase tracking-widest block">${member.playerTag || member.playerId}</span>
                     </div>
+                    ${canMakeCaptain ? `
+                    <button type="button" class="make-captain-btn text-[10px] font-mono uppercase tracking-wider text-amber-300 border border-amber-500/50 hover:bg-amber-900/30 px-1.5 py-0.5 rounded transition"
+                            data-player-id="${member.playerId}" title="Transfer captaincy to this player">
+                        Make Captain
+                    </button>
+                    ` : ''}
                     ${hasRemovePermission ? `
                     <button onclick="removeAgent('${member.agentKey}')" class="text-gray-400 hover:text-red-500 hover:bg-red-900/20 p-1 rounded transition">
                         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -340,6 +349,12 @@ export function renderRosterUI(roster, reason = 'unknown') {
             `;
         }
     }
+
+    // Buttons were created via innerHTML, so attach handlers afterwards.
+    // The href and method come from the server link, never from a hardcoded route.
+    grid.querySelectorAll('.make-captain-btn').forEach(btn => {
+        btn.onclick = () => transferCaptain(roster._links.transfer_captain, btn.dataset.playerId);
+    });
 
     const actionsBox = document.getElementById('hateoas-actions');
     actionsBox.innerHTML = '';
@@ -490,6 +505,105 @@ window.removeAgent = async (agentKey) => {
 
     loadRoster();
 };
+
+const CAPTAIN_ERROR_TITLES = {
+    400: 'Invalid Captain Transfer',
+    401: 'Session Expired',
+    403: 'Only The Captain Can Do This',
+    404: 'Player Not In Roster',
+    409: 'Roster Is Not In Draft'
+};
+
+/**
+ * Transfers captaincy by following the server-provided _links.transfer_captain (PUT /rosters/{id}/captain).
+ * On success it re-fetches the roster (Re-GET) so the server can recalculate _links for the new captain.
+ * On 409 it also re-fetches, because our view of the roster state is stale.
+ * Returns { ok, status, code?, message? } so callers and tests can react to the outcome.
+ */
+export async function transferCaptain(link, newCaptainId) {
+    if (!link) {
+        renderCaptainFeedback(400, { code: 'NO_LINK', message: 'This roster does not offer a transfer_captain action.' });
+        return { ok: false, status: 0, code: 'NO_LINK' };
+    }
+
+    if (ROSTER_SERVICE === 'mock') {
+        if (currentRoster) {
+            currentRoster.members.forEach(m => { m.roleType = m.playerId === newCaptainId ? 'CAPTAIN' : 'PLAYER'; });
+            currentRoster.captainId = newCaptainId;
+            currentRoster._links = mockServerLinks(currentRoster);
+            renderRosterUI(currentRoster);
+        }
+        return { ok: true, status: 200 };
+    }
+
+    const token = localStorage.getItem('jwt_token') || 'mock-jwt-token';
+    let res;
+    try {
+        res = await apiFetch(resolveHalUrl(link.href), {
+            method: link.method,
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Player-Id': CURRENT_USER_ID,
+                'Authorization': `Bearer ${token}`
+            },
+            body: JSON.stringify({ newCaptainId })
+        });
+    } catch (e) {
+        console.error('Captain transfer failed:', e);
+        renderCaptainFeedback(0, { code: 'NETWORK_ERROR', message: 'Roster service is not reachable. Try again.' });
+        return { ok: false, status: 0, code: 'NETWORK_ERROR' };
+    }
+
+    if (res.ok) {
+        renderCaptainFeedback(null);
+        await loadRoster(); // Re-GET: fresh state and fresh _links (old captain loses transfer_captain)
+        return { ok: true, status: res.status };
+    }
+
+    const error = await readErrorDto(res);
+    renderCaptainFeedback(res.status, error);
+    if (res.status === 409) {
+        await loadRoster(); // roster was locked/archived meanwhile: show the real state
+    }
+    return { ok: false, status: res.status, code: error.code, message: error.message };
+}
+
+// Reads the backend ErrorDto { code, message }; tolerates Micronaut default errors and empty bodies.
+async function readErrorDto(res) {
+    const raw = await res.text();
+    try {
+        const data = raw ? JSON.parse(raw) : {};
+        return {
+            code: data.code || 'UNKNOWN_ERROR',
+            message: data.message || data?._embedded?.errors?.[0]?.message || `HTTP ${res.status}`
+        };
+    } catch {
+        return { code: 'UNKNOWN_ERROR', message: raw || `HTTP ${res.status}` };
+    }
+}
+
+// Shows (or clears, when status is null) the result card. Uses textContent, so server text cannot inject HTML.
+function renderCaptainFeedback(status, error) {
+    const box = document.getElementById('captain-feedback');
+    if (!box) return;
+    box.innerHTML = '';
+    if (status === null) return;
+
+    const card = document.createElement('div');
+    card.className = 'p-3 bg-red-950/80 border border-red-500/60 rounded clip-card';
+    card.dataset.status = String(status);
+
+    const title = document.createElement('span');
+    title.className = 'font-teko text-lg text-red-300 uppercase block';
+    title.textContent = CAPTAIN_ERROR_TITLES[status] || 'Captain Transfer Failed';
+
+    const message = document.createElement('div');
+    message.className = 'text-xs font-mono text-gray-300 mt-1';
+    message.textContent = `${error.code}: ${error.message}`;
+
+    card.append(title, message);
+    box.appendChild(card);
+}
 
 async function executeHalAction(link) {
     const token = localStorage.getItem('jwt_token') || 'mock-jwt-token';
